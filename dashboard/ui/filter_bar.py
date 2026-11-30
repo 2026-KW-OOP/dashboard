@@ -1,4 +1,3 @@
-"""화면 오른쪽 위 필터 영역 (자치구·업종 등 범주형 컬럼 다중 선택)."""
 from __future__ import annotations
 
 from typing import Optional
@@ -18,14 +17,6 @@ class FilterBar:
         self.columns = columns or ColumnMap()
 
     def render(self, dataset: Dataset) -> list[FilterCondition]:
-        """필터 위젯을 그리고 사용자가 고른 조건을 반환한다.
-
-        입력: dataset — 필터 선택지(get_unique_values)를 뽑을 데이터.
-        동작: 자치구·업종 컬럼이 있으면 그 둘을, 없으면 값 종류가 적은 범주형
-              컬럼 몇 개를 자동으로 골라 multiselect로 나란히 그린다.
-        반환: 값을 하나라도 고른 컬럼만 FilterCondition("in")으로 담은 리스트.
-              아무것도 안 골랐으면 빈 리스트(전체 보기).
-        """
         import streamlit as st
 
         targets = self._resolve_columns(dataset)
