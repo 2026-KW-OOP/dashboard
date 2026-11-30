@@ -1,50 +1,105 @@
-"""전체 페이지 배치 관리."""
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import Optional
+from dataclasses import asdict, dataclass
+from typing import Optional, Protocol
 
 import pandas as pd
+from plotly.graph_objects import Figure
 
 from dashboard.models.dataset import Dataset
-from dashboard.services.filter import DataFilter, FilterCondition
-from dashboard.ui.filter_bar import FilterBar
-from dashboard.ui.metrics import ColumnMap, MetricsCalculator
+from dashboard.services.filter import FilterCondition
+from dashboard.ui.metrics import ColumnMap, SummaryMetrics, TopItem
 from dashboard.ui.sidebar import SidebarState
-from dashboard.ui.style import PageStyle
 from dashboard.utils.exceptions import ChartRenderError, EmptyDatasetError
-from dashboard.visualization.builders import ChartSpec
-from dashboard.visualization.factory import ChartFactory
+from dashboard.visualization.builders import ChartBuilder, ChartSpec
+
+
+class RowFilter(Protocol):
+    def apply(self, df: pd.DataFrame, filters: list[FilterCondition]) -> pd.DataFrame: ...
+
+
+class ChartProvider(Protocol):
+    def create(self, spec: ChartSpec) -> ChartBuilder: ...
+
+
+class MetricsProvider(Protocol):
+    COUNT_COLUMN: str
+    columns: ColumnMap
+
+    def summarize(self, df: pd.DataFrame) -> SummaryMetrics: ...
+
+    def count_by(
+        self,
+        df: pd.DataFrame,
+        column: str,
+        top_n: Optional[int] = None,
+        merge_rest: bool = False,
+    ) -> pd.DataFrame: ...
+
+
+class FilterControl(Protocol):
+    def render(self, dataset: Dataset) -> list[FilterCondition]: ...
+
+
+class PageStyler(Protocol):
+    def inject(self, mode: str) -> None: ...
+
+    def kpi_card(self, label: str, value: str, sub: str, primary: bool = False) -> str: ...
+
+    def style_figure(self, figure: Figure, mode: str) -> Figure: ...
+
+
+@dataclass(frozen=True)
+class ChartSlot:
+    column_key: str
+    chart_type: str
+    title: str
+    top_n: Optional[int] = None
+    merge_rest: bool = False
+    orientation: str = "v"
+    width: int = 1
+
+
+@dataclass(frozen=True)
+class KpiSlot:
+    label: str
+    value: str
+    sub: str
+    source: Optional[str] = None
+    column_key: Optional[str] = None
+    primary: bool = False
 
 
 class PageLayout:
     BAR_TOP_N = 10
     PIE_TOP_N = 6
+    KPI_SLOTS = (
+        KpiSlot("전체 가맹점 수", "{total:,}개", "필터에 해당하는 가맹점", primary=True),
+        KpiSlot("가맹점이 가장 많은 {district}", "{name}", "{count:,}개 (선택 범위의 {ratio:.1%})",
+                source="top_district", column_key="district"),
+        KpiSlot("가장 큰 비율의 업종", "{name}", "선택 범위의 {ratio:.1%}", source="top_category", column_key="category"),
+    )
+    CHART_SLOTS = (
+        ChartSlot("district", "bar", "{column}별 가맹점 현황", top_n=BAR_TOP_N, orientation="h", width=3),
+        ChartSlot("category", "pie", "{column}별 가맹점 비율", top_n=PIE_TOP_N, merge_rest=True, width=2),
+    )
 
     def __init__(
         self,
-        data_filter: DataFilter,
-        chart_factory: ChartFactory,
-        metrics: Optional[MetricsCalculator] = None,
-        filter_bar: Optional[FilterBar] = None,
-        style: Optional[PageStyle] = None,
+        data_filter: RowFilter,
+        chart_factory: ChartProvider,
+        metrics: MetricsProvider,
+        filter_bar: FilterControl,
+        style: PageStyler,
     ) -> None:
         self.data_filter = data_filter
         self.chart_factory = chart_factory
-        self.metrics = metrics or MetricsCalculator(ColumnMap())
-        self.filter_bar = filter_bar or FilterBar(self.metrics.columns)
-        self.style = style or PageStyle()
+        self.metrics = metrics
+        self.filter_bar = filter_bar
+        self.style = style
         self.mode = "light"
 
     def render(self, dataset: Optional[Dataset], sidebar_state: SidebarState) -> None:
-        """헤더·본문·푸터를 조립한다.
-
-        입력: dataset — 파일이 아직 없으면 None. sidebar_state — 사이드바에서
-              모인 설정(SidebarState). 필터는 이 메서드 안에서 FilterBar가 받아 채운다.
-        동작: 스타일을 입히고, 왼쪽에 제목·오른쪽 위에 필터를 그린다. dataset이 None이면
-              안내 화면만 보여준 뒤 끝낸다. 있으면 필터를 적용해 요약 카드와 차트를 그린다.
-        반환: None (화면을 그리는 부수효과만 있음).
-        """
         import streamlit as st
 
         self.mode = sidebar_state.theme_mode
@@ -56,10 +111,9 @@ class PageLayout:
             self._render_header(dataset)
 
         filters: list[FilterCondition] = []
-        if has_data:
+        if dataset is not None and has_data:
             with filter_slot:
                 filters = self.filter_bar.render(dataset)
-        sidebar_state = replace(sidebar_state, filters=filters)
 
         if dataset is None:
             self._render_empty_state()
@@ -68,7 +122,7 @@ class PageLayout:
             st.warning("표시할 데이터가 없어요. 파일 내용이나 시트를 확인해 주세요.")
             return
 
-        filtered = self._apply_filters(dataset.df, sidebar_state.filters)
+        filtered = self._apply_filters(dataset.df, filters)
         if filtered.empty:
             st.warning("선택한 조건에 해당하는 가맹점이 없어요. 필터를 바꿔 보세요.")
             return
@@ -77,13 +131,6 @@ class PageLayout:
         self._render_charts(filtered)
 
     def _render_header(self, dataset: Optional[Dataset]) -> None:
-        """파일명·마지막 업데이트 시간 표시.
-
-        입력: dataset — 있으면 dataset.source_file/loaded_at을 표시에 쓴다.
-        동작: 페이지 제목을 그리고, dataset이 있으면 그 아래 캡션으로
-              파일명과 로드 시각을 덧붙인다.
-        반환: None.
-        """
         import streamlit as st
 
         st.title("📊 서울사랑상품권 가맹점 현황 시각화 대시보드")
@@ -91,24 +138,13 @@ class PageLayout:
             st.caption(f"파일: {dataset.source_file} · 로드 시각: {dataset.loaded_at:%Y-%m-%d %H:%M:%S}")
 
     def _render_empty_state(self) -> None:
-        """파일 미업로드 시 안내 화면. 예시로 샘플 차트를 보여준다.
-
-        입력: 없음.
-        동작: 안내 문구를 띄우고, 실제 데이터 대신 하드코딩된 샘플
-              DataFrame으로 예시 막대 차트를 그려 "차트가 이렇게 보인다"를
-              시연한다.
-        반환: None.
-        """
-        import pandas as pd
-        import plotly.express as px
         import streamlit as st
 
         st.info("왼쪽 사이드바에서 엑셀 파일을 업로드하면 대시보드가 표시됩니다.")
         st.caption("아래는 실제 데이터 대신 보여주는 예시 차트입니다 (샘플 데이터).")
 
         sample = pd.DataFrame({"월": ["1월", "2월", "3월", "4월"], "매출": [120, 150, 90, 200]})
-        fig = px.bar(sample, x="월", y="매출", title="예시 매출 차트")
-        st.plotly_chart(fig, width="stretch")
+        self._render_chart(sample, ChartSpec(chart_type="bar", x="월", y="매출", title="예시 매출 차트"))
 
     def _apply_filters(self, df: pd.DataFrame, filters: list[FilterCondition]) -> pd.DataFrame:
         try:
@@ -120,59 +156,41 @@ class PageLayout:
         import streamlit as st
 
         summary = self.metrics.summarize(df)
-        columns = self.metrics.columns
+        names = asdict(self.metrics.columns)
+        cards = [self._kpi_card(slot, summary, names) for slot in self.KPI_SLOTS]
 
-        total_card = self.style.kpi_card("전체 가맹점 수", f"{summary.total:,}개", "필터에 해당하는 가맹점", primary=True)
+        for area, card in zip(st.columns(len(cards)), cards):
+            area.markdown(card, unsafe_allow_html=True)
 
-        if summary.top_district is not None:
-            top = summary.top_district
-            district_card = self.style.kpi_card(
-                f"가맹점이 가장 많은 {columns.district}",
-                top.name,
-                f"{top.count:,}개 (선택 범위의 {top.ratio:.1%})",
-            )
+    def _kpi_card(self, slot: KpiSlot, summary: SummaryMetrics, names: dict[str, str]) -> str:
+        label = slot.label.format(**names)
+        if slot.source is None:
+            values: dict[str, object] = {"total": summary.total}
         else:
-            district_card = self.style.kpi_card(f"가맹점이 가장 많은 {columns.district}", "-", f"'{columns.district}' 컬럼 없음")
-
-        if summary.top_category is not None:
-            top = summary.top_category
-            category_card = self.style.kpi_card("가장 큰 비율의 업종", top.name, f"선택 범위의 {top.ratio:.1%}")
-        else:
-            category_card = self.style.kpi_card("가장 큰 비율의 업종", "-", f"'{columns.category}' 컬럼 없음")
-
-        for slot, card in zip(st.columns(3), (total_card, district_card, category_card)):
-            slot.markdown(card, unsafe_allow_html=True)
+            item: Optional[TopItem] = getattr(summary, slot.source)
+            if item is None:
+                missing = names.get(slot.column_key or "", "")
+                return self.style.kpi_card(label, "-", f"'{missing}' 컬럼 없음", primary=slot.primary)
+            values = {"name": item.name, "count": item.count, "ratio": item.ratio}
+        return self.style.kpi_card(label, slot.value.format(**values), slot.sub.format(**values), primary=slot.primary)
 
     def _render_charts(self, df: pd.DataFrame) -> None:
         import streamlit as st
 
-        columns = self.metrics.columns
-        count_column = self.metrics.COUNT_COLUMN
-
-        district_table = self.metrics.count_by(df, columns.district, top_n=self.BAR_TOP_N)
-        category_table = self.metrics.count_by(df, columns.category, top_n=self.PIE_TOP_N, merge_rest=True)
-
-        bar_spec = ChartSpec(
-            chart_type="bar",
-            x=columns.district,
-            y=count_column,
-            title=f"{columns.district}별 가맹점 현황",
-            orientation="h",
-        )
-        pie_spec = ChartSpec(
-            chart_type="pie",
-            x=columns.category,
-            y=count_column,
-            title=f"{columns.category}별 가맹점 비율",
-        )
-
-        bar_slot, pie_slot = st.columns([3, 2])
-        with bar_slot:
-            with st.container(border=True):
-                self._render_chart(district_table, bar_spec)
-        with pie_slot:
-            with st.container(border=True):
-                self._render_chart(category_table, pie_spec)
+        areas = st.columns([slot.width for slot in self.CHART_SLOTS])
+        for area, slot in zip(areas, self.CHART_SLOTS):
+            column = asdict(self.metrics.columns)[slot.column_key]
+            table = self.metrics.count_by(df, column, top_n=slot.top_n, merge_rest=slot.merge_rest)
+            spec = ChartSpec(
+                chart_type=slot.chart_type,
+                x=column,
+                y=self.metrics.COUNT_COLUMN,
+                title=slot.title.format(column=column),
+                orientation=slot.orientation,
+            )
+            with area:
+                with st.container(border=True):
+                    self._render_chart(table, spec)
 
     def _render_chart(self, table: pd.DataFrame, spec: ChartSpec) -> None:
         import streamlit as st
