@@ -1,4 +1,3 @@
-"""화면에 보여줄 요약 수치와 집계 표를 계산한다 (UI 계층 보조 클래스)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
